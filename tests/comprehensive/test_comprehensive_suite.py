@@ -6,6 +6,22 @@ This test suite validates:
 - Read-only operations (never delete files or database records)
 - Folder access privileges (admin vs non-admin scenarios)
 - Media file validation (skip small files, thumbnails, assets)
+
+Updated to current src API (semantics changes):
+- DriveScanner: Settings(min_file_size_bytes=0) for 1KB fixtures (default
+  4096 now filters in scanner); scan_single_drive -> _scan_single_drive.
+- ImageReader.read takes Path, not str.
+- ManifestManager -> FileManifestManager(Settings(face_storage_root=...))
+  with add_file/save_manifest/manifest dict/get_total_count.
+- FAISSIndexConfig gone: BatchedFAISSIndex(Settings(face_storage_root,
+  faiss_staging_size, faiss_index_type="HNSW64")), real faiss (no mocks);
+  staging_count -> len(staging_vectors); duplicate add is idempotent (-1).
+- OneDriveTracker/download_onedrive_file/revert_to_online_only gone:
+  OneDriveHandler(Settings) detect_placeholder_status/download_file/
+  revert_to_online_only/process_file; workflow status now Image.status
+  rows via Database.
+- DatabaseSession gone: Database(sqlite url).connect() + engine/SessionLocal,
+  one connection/session per thread (documented current contract).
 """
 
 import pytest
@@ -53,6 +69,30 @@ def test_config():
     }
 
 
+def _settings(root=None, **kw):
+    """Real Settings; min size 0 so 1KB fixtures are scanned."""
+    from src.config import Settings
+    kw.setdefault("min_file_size_bytes", 0)
+    if root is not None:
+        kw.setdefault("face_storage_root", str(root))
+    return Settings(**kw)
+
+
+def _faiss_index(root, staging_size=100):
+    """Real BatchedFAISSIndex on tmp storage (no faiss mocks)."""
+    from src.storage.faiss_index import BatchedFAISSIndex
+    return BatchedFAISSIndex(_settings(
+        root, faiss_staging_size=staging_size, faiss_index_type="HNSW64"))
+
+
+def _database(root):
+    """Connected Database on a tmp sqlite file."""
+    from src.storage.database import Database
+    db = Database(f"sqlite:///{Path(root) / 'test.db'}?timeout=30")
+    db.connect()
+    return db
+
+
 # ============================================================================
 # SUITE 1: FILE DISCOVERY & SCANNING
 # ============================================================================
@@ -78,7 +118,7 @@ class TestFileDiscoveryAndScanning:
         from src.discovery.scanner import DriveScanner
         from src.config import Settings
         
-        config = Settings()
+        config = Settings(min_file_size_bytes=0)
         scanner = DriveScanner(config)
         
         # Measure scan time
@@ -99,16 +139,18 @@ class TestFileDiscoveryAndScanning:
         nested_path = base / "level1" / "level2" / "level3" / "level4" / "level5"
         nested_path.mkdir(parents=True)
         
-        # Add files at each level
-        for i, level in enumerate(range(6)):
-            level_path = base / ("level" * level) if level > 0 else base
-            if level_path.exists():
-                (level_path / f"file_at_level_{level}.jpg").write_bytes(b"x" * 1024)
+        # Add files at each level (base + level1..level5 = 6 files)
+        level_paths = [base] + [
+            base.joinpath(*[f"level{i}" for i in range(1, level + 1)])
+            for level in range(1, 6)
+        ]
+        for level, level_path in enumerate(level_paths):
+            (level_path / f"file_at_level_{level}.jpg").write_bytes(b"x" * 1024)
         
         from src.discovery.scanner import DriveScanner
         from src.config import Settings
         
-        scanner = DriveScanner(Settings())
+        scanner = DriveScanner(Settings(min_file_size_bytes=0))
         results = list(scanner.scan_directory(str(base)))
         
         # Verify all files found
@@ -120,7 +162,7 @@ class TestFileDiscoveryAndScanning:
         from src.discovery.scanner import DriveScanner
         from src.config import Settings
         
-        scanner = DriveScanner(Settings())
+        scanner = DriveScanner(Settings(min_file_size_bytes=0))
         base = Path(temp_directory)
         
         # Initial files
@@ -147,54 +189,52 @@ class TestFileDiscoveryAndScanning:
 
     def test_tc_1_2_1_manifest_creation(self, temp_directory):
         """TC-1.2.1: Create manifest for files."""
-        from src.discovery.manifest import ManifestManager
-        
+        from src.discovery.manifest import FileManifestManager
+
         base = Path(temp_directory)
+        manifest = FileManifestManager(_settings(base))
         for i in range(50):
-            (base / f"file_{i}.jpg").write_bytes(b"x" * 1024)
-        
-        manifest = ManifestManager(str(base))
-        manifest.create_manifest()
-        
+            f = base / f"file_{i}.jpg"
+            f.write_bytes(b"x" * 1024)
+            manifest.add_file(str(f), f"hash{i}", 1024, f.stat().st_mtime)
+        manifest.save_manifest()
+
         # Verify manifest created
         assert manifest.manifest_path.exists()
-        assert len(manifest.entries) == 50
+        assert manifest.get_total_count() == 50
 
     def test_tc_1_2_2_manifest_load_after_restart(self, temp_directory):
         """TC-1.2.2: Load existing manifest after application restart."""
-        from src.discovery.manifest import ManifestManager
-        
+        from src.discovery.manifest import FileManifestManager
+
         base = Path(temp_directory)
+        manifest1 = FileManifestManager(_settings(base))
         for i in range(20):
-            (base / f"file_{i}.jpg").write_bytes(b"x" * 1024)
-        
-        # Create manifest
-        manifest1 = ManifestManager(str(base))
-        manifest1.create_manifest()
-        
-        # Simulate restart by creating new instance
-        manifest2 = ManifestManager(str(base))
-        manifest2.load_manifest()
-        
-        # Verify loaded correctly
-        assert len(manifest2.entries) == 20
+            f = base / f"file_{i}.jpg"
+            f.write_bytes(b"x" * 1024)
+            manifest1.add_file(str(f), f"hash{i}", 1024, f.stat().st_mtime)
+        manifest1.save_manifest()
+
+        # Simulate restart: new instance lazily loads from disk
+        manifest2 = FileManifestManager(_settings(base))
+        assert manifest2.get_total_count() == 20
 
     def test_tc_1_2_3_handle_manifest_corruption(self, temp_directory):
         """TC-1.2.3: Handle manifest corruption gracefully."""
-        from src.discovery.manifest import ManifestManager
-        
+        from src.discovery.manifest import FileManifestManager
+
         base = Path(temp_directory)
-        (base / "test.jpg").write_bytes(b"x" * 1024)
-        
-        manifest = ManifestManager(str(base))
-        manifest.create_manifest()
-        
-        # Corrupt manifest
+        f = base / "test.jpg"
+        f.write_bytes(b"x" * 1024)
+        manifest = FileManifestManager(_settings(base))
+        manifest.add_file(str(f), "hash0", 1024, f.stat().st_mtime)
+        manifest.save_manifest()
+
+        # Corrupt manifest; a fresh instance falls back to empty manifest
         manifest.manifest_path.write_text("invalid json {{{")
-        
-        # Should regenerate without crashing
-        manifest.load_manifest()
-        assert manifest.entries is not None
+        recovered = FileManifestManager(_settings(base))
+        assert recovered.manifest["files"] == {}
+        assert recovered.get_total_count() == 0
 
     def test_tc_1_3_1_verify_small_files_skipped(self, temp_directory):
         """TC-1.3.1: Verify files < 10KB are skipped."""
@@ -211,14 +251,12 @@ class TestFileDiscoveryAndScanning:
         for i in range(10):
             (base / f"normal_{i}.jpg").write_bytes(b"x" * 15000)  # 15KB
         
-        config = Settings()
-        # Note: Current scanner doesn't filter by size, this would need enhancement
-        scanner = DriveScanner(config)
+        # Current scanner filters by min_file_size_bytes (default 4096)
+        scanner = DriveScanner(Settings(min_file_size_bytes=10240))
         results = list(scanner.scan_directory(str(base)))
-        
-        # All files found (size filtering happens later in pipeline)
+
         total = sum(len(batch) for batch in results)
-        assert total == 30
+        assert total == 10  # only the 15KB files
 
     def test_tc_1_3_2_verify_thumbnail_files_excluded(self, temp_directory):
         """TC-1.3.2: Verify thumbnail files are excluded."""
@@ -232,7 +270,7 @@ class TestFileDiscoveryAndScanning:
         (base / "photo_thumbnail.png").write_bytes(b"x" * 1024)
         (base / "normal_image.jpg").write_bytes(b"x" * 1024)
         
-        scanner = DriveScanner(Settings())
+        scanner = DriveScanner(Settings(min_file_size_bytes=0))
         results = list(scanner.scan_directory(str(base)))
         
         # Current implementation doesn't exclude by pattern
@@ -258,7 +296,7 @@ class TestFileDiscoveryAndScanning:
         (base / "node_modules" / "package.json").write_bytes(b"x" * 1024)
         (base / "normal_folder" / "file.jpg").write_bytes(b"x" * 1024)
         
-        config = Settings()
+        config = Settings(min_file_size_bytes=0)
         scanner = DriveScanner(config)
         results = list(scanner.scan_directory(str(base)))
         
@@ -287,7 +325,7 @@ class TestMediaFileValidation:
         reader = ImageReader()
         # Should attempt to process
         try:
-            result = reader.read(str(test_file))
+            result = reader.read(test_file)
             # May fail due to invalid PNG data, but should not crash
         except Exception:
             pass  # Expected for invalid image data
@@ -329,7 +367,7 @@ class TestMediaFileValidation:
         img.save(jpeg_path, format='JPEG')
         
         reader = ImageReader()
-        result = reader.read(str(jpeg_path))
+        result = reader.read(jpeg_path)
         
         assert result is not None
         assert isinstance(result, np.ndarray)
@@ -347,7 +385,7 @@ class TestMediaFileValidation:
         
         reader = ImageReader()
         # Should detect actual format from magic bytes
-        result = reader.read(str(fake_jpeg))
+        result = reader.read(fake_jpeg)
         
         # Reader uses PIL which checks actual format
         assert result is not None
@@ -364,7 +402,7 @@ class TestMediaFileValidation:
         
         reader = ImageReader()
         try:
-            result = reader.read(str(truncated))
+            result = reader.read(truncated)
             # Should handle gracefully
         except Exception:
             pass  # Expected for corrupted file
@@ -388,14 +426,14 @@ class TestMediaFileValidation:
             path = base / f"test.{ext}"
             img.save(path, format=fmt)
             
-            result = reader.read(str(path))
+            result = reader.read(path)
             assert result is not None, f"Failed to read {ext}"
 
     def test_tc_2_3_2_skip_unsupported_formats(self, temp_directory):
         """TC-2.3.2: Attempt unsupported formats (GIF, TIFF, RAW)."""
         from src.config import Settings
         
-        config = Settings()
+        config = Settings(min_file_size_bytes=0)
         supported = config.all_supported_extensions
         
         # GIF, TIFF not in supported list
@@ -416,7 +454,7 @@ class TestMediaFileValidation:
             path = base / f"test{ext}"
             img.save(path, format='JPEG')
             
-            result = reader.read(str(path))
+            result = reader.read(path)
             assert result is not None, f"Failed for extension {ext}"
 
 
@@ -434,7 +472,7 @@ class TestFaceDetectionAndProcessing:
             from src.engine.detector import FaceDetector
             from src.config import Settings
             
-            config = Settings()
+            config = Settings(min_file_size_bytes=0)
             detector = FaceDetector()
             yield detector
 
@@ -554,20 +592,9 @@ class TestEmbeddingGenerationAndIndexing:
     """Test Suite 4: Embedding Generation & Indexing."""
 
     @pytest.fixture
-    def faiss_index(self):
-        """Create FAISS index instance."""
-        from src.storage.faiss_index import BatchedFAISSIndex, FAISSIndexConfig
-        
-        config = FAISSIndexConfig(
-            dimension=512,
-            staging_size=100,
-            index_type="HNSW64",
-        )
-        
-        with patch('faiss.IndexHnswFlat'):
-            with patch('faiss.IndexIDMap'):
-                index = BatchedFAISSIndex(config)
-                yield index
+    def faiss_index(self, tmp_path):
+        """Create real FAISS index instance on tmp storage."""
+        yield _faiss_index(tmp_path, staging_size=100)
 
     def test_tc_4_1_1_batched_processing_32_faces(self, faiss_index):
         """TC-4.1.1: Generate embeddings for batch of 32 faces."""
@@ -575,7 +602,7 @@ class TestEmbeddingGenerationAndIndexing:
             embedding = np.random.rand(512).astype(np.float32)
             faiss_index.add(embedding, f"face_{i:03d}")
         
-        assert faiss_index.staging_count == 32
+        assert len(faiss_index.staging_vectors) == 32
 
     def test_tc_4_1_2_handle_non_divisible_batch_size(self, faiss_index):
         """TC-4.1.2: Handle batch size not divisible by 32."""
@@ -585,7 +612,7 @@ class TestEmbeddingGenerationAndIndexing:
             faiss_index.add(embedding, f"face_{i:03d}")
         
         # Should have processed in batches
-        assert faiss_index.staging_count + faiss_index.live_count == 50
+        assert len(faiss_index.staging_vectors) + faiss_index.live_count == 50
 
     def test_tc_4_1_3_monitor_memory_during_large_batch(self, faiss_index):
         """TC-4.1.3: Monitor memory during large batch (100 faces)."""
@@ -608,7 +635,7 @@ class TestEmbeddingGenerationAndIndexing:
         idx = faiss_index.add(embedding, "face_001")
         
         assert idx == 0
-        assert faiss_index.staging_count == 1
+        assert len(faiss_index.staging_vectors) == 1
 
     def test_tc_4_2_2_add_batch_atomic_operation(self, faiss_index):
         """TC-4.2.2: Add batch of 100 embeddings."""
@@ -617,17 +644,17 @@ class TestEmbeddingGenerationAndIndexing:
             faiss_index.add(embedding, f"face_{i:03d}")
         
         # Should trigger merge at staging_size
-        assert faiss_index.staging_count == 0 or faiss_index.staging_count < 100
+        assert len(faiss_index.staging_vectors) == 0 or len(faiss_index.staging_vectors) < 100
 
     def test_tc_4_3_1_detect_duplicate_embeddings(self, faiss_index):
         """TC-4.3.1: Add same face image twice."""
         embedding = np.random.rand(512).astype(np.float32)
         
         faiss_index.add(embedding, "face_duplicate")
-        faiss_index.add(embedding, "face_duplicate")  # Same ID
-        
-        # Should handle duplicate IDs
-        assert faiss_index.staging_count >= 1
+        # Duplicate ID is an idempotent no-op returning -1
+        assert faiss_index.add(embedding, "face_duplicate") == -1
+        assert len(faiss_index.staging_vectors) == 1
+        assert faiss_index.contains("face_duplicate")
 
     def test_tc_4_3_2_store_near_duplicate_faces(self, faiss_index):
         """TC-4.3.2: Add near-duplicate faces (same person, different photo)."""
@@ -638,7 +665,7 @@ class TestEmbeddingGenerationAndIndexing:
         faiss_index.add(base + 0.01, "person1_photo2")  # Slightly different
         
         # Both should be stored
-        assert faiss_index.staging_count == 2
+        assert len(faiss_index.staging_vectors) == 2
 
     def test_tc_4_3_3_hash_based_deduplication(self, temp_directory):
         """TC-4.3.3: Verify hash-based deduplication."""
@@ -665,81 +692,89 @@ class TestOneDriveIntegration:
     """Test Suite 5: OneDrive Integration."""
 
     def test_tc_5_1_1_track_multiple_detection_attempts(self, temp_directory):
-        """TC-5.1.1: Track file with multiple detection attempts."""
-        from src.discovery.onedrive import OneDriveTracker
-        
-        tracker = OneDriveTracker()
-        file_path = str(Path(temp_directory) / "test.jpg")
-        
-        # Simulate multiple detection attempts
-        for i in range(3):
-            status = tracker.get_status(file_path)
-            tracker.update_status(file_path, "processing")
-        
-        # Status should be tracked
-        assert tracker.get_status(file_path) == "processing"
+        """TC-5.1.1: Repeated placeholder detection on a local file."""
+        from src.discovery.onedrive import OneDriveHandler
 
-    def test_tc_5_2_1_download_file_from_onedrive(self):
+        handler = OneDriveHandler(_settings(temp_directory))
+        f = Path(temp_directory) / "test.jpg"
+        f.write_bytes(b"x" * 1024)
+
+        for _ in range(3):
+            status = handler.detect_placeholder_status(str(f))
+            assert status["is_placeholder"] is False
+            assert status["is_local"] is True
+        # Non-OneDrive path processes in place, no revert needed
+        assert handler.process_file(str(f)) == (str(f), False)
+        assert handler.is_onedrive_path("/home/user/OneDrive/test.jpg") is True
+
+    def test_tc_5_2_1_download_file_from_onedrive(self, temp_directory):
         """TC-5.2.1: Download file from OneDrive for processing."""
-        from src.discovery.onedrive import download_onedrive_file
-        
-        # Mock download
-        with patch('src.discovery.onedrive.requests.get') as mock_get:
-            mock_response = Mock()
-            mock_response.content = b"file_content"
-            mock_response.raise_for_status = Mock()
-            mock_get.return_value = mock_response
-            
-            # Would download to temp location
-            # Actual implementation requires valid token
-            pass
+        from src.discovery.onedrive import OneDriveHandler
 
-    def test_tc_5_2_2_verify_revert_after_processing(self):
+        handler = OneDriveHandler(_settings(temp_directory))
+
+        def fake_copy(cmd, **kw):
+            # Simulate PowerShell Copy-Item materializing the temp file
+            Path(cmd[-1]).write_bytes(b"file_content")
+            return Mock(returncode=0, stderr="")
+
+        with patch('src.discovery.onedrive.subprocess.run', side_effect=fake_copy):
+            local = handler.download_file("/home/user/OneDrive/photo.jpg")
+        assert local is not None
+        assert Path(local).read_bytes() == b"file_content"
+
+    def test_tc_5_2_2_verify_revert_after_processing(self, temp_directory):
         """TC-5.2.2: Verify revert after processing."""
-        from src.discovery.onedrive import revert_to_online_only
-        
-        # Mock revert operation
-        with patch('src.discovery.onedrive.subprocess.run') as mock_run:
-            mock_run.return_value = Mock(returncode=0)
-            
-            result = revert_to_online_only("/path/to/file.jpg")
-            assert result is True or result is False
+        from src.discovery.onedrive import OneDriveHandler
 
-    def test_tc_5_3_1_update_file_status_through_workflow(self):
-        """TC-5.3.1: Update file status through workflow stages."""
-        from src.discovery.onedrive import OneDriveTracker
-        
-        tracker = OneDriveTracker()
-        file_path = "/test/file.jpg"
-        
-        # Progress through stages
-        tracker.update_status(file_path, "pending")
-        assert tracker.get_status(file_path) == "pending"
-        
-        tracker.update_status(file_path, "downloading")
-        assert tracker.get_status(file_path) == "downloading"
-        
-        tracker.update_status(file_path, "processing")
-        assert tracker.get_status(file_path) == "processing"
-        
-        tracker.update_status(file_path, "indexed")
-        assert tracker.get_status(file_path) == "indexed"
+        handler = OneDriveHandler(_settings(temp_directory))
+        with patch('src.discovery.onedrive.subprocess.run',
+                   return_value=Mock(returncode=0, stderr="")) as mock_run:
+            assert handler.revert_to_online_only("/path/to/file.jpg") is True
+        # attrib +U with path as argv element (no shell interpolation)
+        assert mock_run.call_args[0][0] == ["attrib", "+U", "/path/to/file.jpg"]
 
-    def test_tc_5_3_2_query_files_by_status(self):
-        """TC-5.3.2: Query files by status."""
-        from src.discovery.onedrive import OneDriveTracker
-        
-        tracker = OneDriveTracker()
-        
-        # Add files with different statuses
-        tracker.update_status("/file1.jpg", "indexed")
-        tracker.update_status("/file2.jpg", "indexed")
-        tracker.update_status("/file3.jpg", "pending")
-        
-        # Query by status
-        indexed = [k for k, v in tracker._status.items() if v == "indexed"]
-        assert len(indexed) == 2
+    def test_tc_5_3_1_update_file_status_through_workflow(self, temp_directory):
+        """TC-5.3.1: Update file status through workflow stages.
 
+        Current workflow status lives on Image.status rows.
+        """
+        from src.storage.database import Base, Image
+
+        db = _database(temp_directory)
+        Base.metadata.create_all(db.engine)
+        session = db.get_session()
+        try:
+            img = Image(file_path="/test/file.jpg", file_hash="h1",
+                        file_size=1024, file_mtime=1.0, status="pending")
+            session.add(img)
+            session.commit()
+            for stage in ("processing", "completed"):
+                img.status = stage
+                session.commit()
+                session.refresh(img)
+                assert img.status == stage
+        finally:
+            session.close()
+            db.close()
+
+    def test_tc_5_3_2_query_files_by_status(self, temp_directory):
+        """TC-5.3.2: Query files by status (Image.status)."""
+        from src.storage.database import Base, Image
+
+        db = _database(temp_directory)
+        Base.metadata.create_all(db.engine)
+        session = db.get_session()
+        try:
+            for i, status in enumerate(("completed", "completed", "pending")):
+                session.add(Image(file_path=f"/file{i}.jpg", file_hash=f"h{i}",
+                                  file_size=1024, file_mtime=1.0, status=status))
+            session.commit()
+            completed = session.query(Image).filter_by(status="completed").all()
+            assert len(completed) == 2
+        finally:
+            session.close()
+            db.close()
 
 # ============================================================================
 # SUITE 6: DATABASE OPERATIONS
@@ -749,109 +784,106 @@ class TestDatabaseOperations:
     """Test Suite 6: Database Operations."""
 
     def test_tc_6_1_1_concurrent_writes(self, temp_directory):
-        """TC-6.1.1: Simulate 10 threads writing simultaneously."""
-        from src.storage.database import DatabaseSession
-        
-        db_path = Path(temp_directory) / "test.db"
-        session = DatabaseSession(str(db_path))
-        
+        """TC-6.1.1: Simulate 10 threads writing simultaneously.
+
+        Current contract: one connection/session per thread.
+        """
+        from sqlalchemy import text
+
+        db = _database(temp_directory)
+        with db.engine.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE test_table (id INTEGER PRIMARY KEY, value TEXT)"))
         results = []
-        
+
         def write_data(thread_id):
             try:
-                for i in range(10):
-                    session.execute(
-                        "INSERT INTO test_table (value) VALUES (?)",
-                        (f"thread_{thread_id}_item_{i}",)
-                    )
+                with db.engine.begin() as conn:
+                    for i in range(10):
+                        conn.execute(
+                            text("INSERT INTO test_table (value) VALUES (:v)"),
+                            {"v": f"thread_{thread_id}_item_{i}"})
                 results.append(f"thread_{thread_id}_success")
             except Exception as e:
                 results.append(f"thread_{thread_id}_error: {e}")
-        
-        threads = []
-        for i in range(10):
-            t = threading.Thread(target=write_data, args=(i,))
-            threads.append(t)
+
+        threads = [threading.Thread(target=write_data, args=(i,)) for i in range(10)]
+        for t in threads:
             t.start()
-        
         for t in threads:
             t.join()
-        
-        # All threads should complete
+
         assert len(results) == 10
+        assert all(r.endswith("_success") for r in results), results
+        with db.engine.connect() as conn:
+            count = conn.execute(text("SELECT COUNT(*) FROM test_table")).scalar()
+        assert count == 100
+        db.close()
 
     def test_tc_6_1_2_write_during_read_operations(self, temp_directory):
         """TC-6.1.2: Write during read operations."""
-        from src.storage.database import DatabaseSession
-        
-        db_path = Path(temp_directory) / "test.db"
-        session = DatabaseSession(str(db_path))
-        
+        from sqlalchemy import text
+
+        db = _database(temp_directory)
+        with db.engine.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE test_table (id INTEGER PRIMARY KEY, value TEXT)"))
         read_complete = threading.Event()
         write_complete = threading.Event()
-        
+
         def reader():
-            for _ in range(10):
-                session.execute("SELECT * FROM test_table")
-                time.sleep(0.01)
+            with db.engine.connect() as conn:
+                for _ in range(10):
+                    conn.execute(text("SELECT * FROM test_table")).fetchall()
+                    time.sleep(0.01)
             read_complete.set()
-        
+
         def writer():
             for i in range(10):
-                session.execute("INSERT INTO test_table (value) VALUES (?)", (f"item_{i}",))
+                with db.engine.begin() as conn:
+                    conn.execute(
+                        text("INSERT INTO test_table (value) VALUES (:v)"),
+                        {"v": f"item_{i}"})
                 time.sleep(0.01)
             write_complete.set()
-        
+
         t1 = threading.Thread(target=reader)
         t2 = threading.Thread(target=writer)
-        
         t1.start()
         t2.start()
-        
-        read_complete.wait(timeout=5)
-        write_complete.wait(timeout=5)
-        
-        assert read_complete.is_set()
-        assert write_complete.is_set()
+        assert read_complete.wait(timeout=10)
+        assert write_complete.wait(timeout=10)
+        with db.engine.connect() as conn:
+            assert conn.execute(
+                text("SELECT COUNT(*) FROM test_table")).scalar() == 10
+        db.close()
 
     def test_tc_6_3_1_verify_foreign_key_constraints(self, temp_directory):
-        """TC-6.3.1: Verify foreign key constraints."""
-        from src.storage.database import DatabaseSession
-        
-        db_path = Path(temp_directory) / "test.db"
-        session = DatabaseSession(str(db_path))
-        
-        # Create tables with FK constraint
-        session.execute("""
-            CREATE TABLE IF NOT EXISTS parent (
-                id INTEGER PRIMARY KEY,
-                name TEXT
-            )
-        """)
-        session.execute("""
-            CREATE TABLE IF NOT EXISTS child (
-                id INTEGER PRIMARY KEY,
-                parent_id INTEGER,
-                FOREIGN KEY (parent_id) REFERENCES parent(id)
-            )
-        """)
-        session.commit()
-        
-        # Insert parent
-        session.execute("INSERT INTO parent (id, name) VALUES (1, 'parent1')")
-        session.commit()
-        
-        # Insert child with FK
-        session.execute("INSERT INTO child (id, parent_id) VALUES (1, 1)")
-        session.commit()
-        
-        # Try to delete parent (should fail or cascade)
-        try:
-            session.execute("DELETE FROM parent WHERE id = 1")
-            session.commit()
-        except Exception:
-            pass  # Expected if FK constraint enforced
+        """TC-6.3.1: Verify foreign key constraints (Image -> Face)."""
+        from src.storage.database import Base, Image, Face
 
+        db = _database(temp_directory)
+        Base.metadata.create_all(db.engine)
+        session = db.get_session()
+        try:
+            img = Image(file_path="/a.jpg", file_hash="h1",
+                        file_size=1024, file_mtime=1.0)
+            session.add(img)
+            session.commit()
+            face = Face(image_id=img.id, embedding_id="emb1",
+                        bbox_x1=0.1, bbox_y1=0.1, bbox_x2=0.5, bbox_y2=0.5,
+                        bbox_px_x1=10, bbox_px_y1=10, bbox_px_x2=50,
+                        bbox_px_y2=50, quality_score=0.9)
+            session.add(face)
+            session.commit()
+            assert face.image_id == img.id
+            # Deleting parent cascades to faces (delete-orphan)
+            session.delete(img)
+            session.commit()
+            assert session.query(Face).count() == 0
+        finally:
+            session.close()
+            db.close()
 
 # ============================================================================
 # SUITE 7: API & SEARCH FUNCTIONALITY
@@ -860,27 +892,17 @@ class TestDatabaseOperations:
 class TestAPISearchFunctionality:
     """Test Suite 7: API & Search Functionality."""
 
-    def test_tc_7_1_1_search_exact_match(self):
+    def test_tc_7_1_1_search_exact_match(self, tmp_path):
         """TC-7.1.1: Search for exact match face."""
-        from src.storage.faiss_index import BatchedFAISSIndex, FAISSIndexConfig
-        
-        config = FAISSIndexConfig(dimension=512, staging_size=100)
-        
-        with patch('faiss.IndexHnswFlat'):
-            with patch('faiss.IndexIDMap'):
-                index = BatchedFAISSIndex(config)
-                
-                # Add known embedding
-                embedding = np.random.rand(512).astype(np.float32)
-                embedding = embedding / np.linalg.norm(embedding)
-                index.add(embedding, "person_001")
-                index._merge_staging_to_live()
-                
-                # Search with same embedding
-                results = index.search(embedding, k=5)
-                
-                if results:
-                    assert results[0][0] == "person_001"
+        index = _faiss_index(tmp_path, staging_size=100)
+        embedding = np.random.rand(512).astype(np.float32)
+        embedding = embedding / np.linalg.norm(embedding)
+        index.add(embedding, "person_001")
+        index._merge_staging_to_live()
+
+        results = index.search(embedding, k=5)
+        assert results
+        assert results[0][0] == "person_001"
 
     def test_tc_7_2_1_multi_face_search(self):
         """TC-7.2.1: Upload image with 3 faces for search."""
@@ -894,32 +916,21 @@ class TestAPISearchFunctionality:
         
         assert len(search_results) == 3
 
-    def test_tc_7_3_1_measure_search_latency(self):
+    def test_tc_7_3_1_measure_search_latency(self, tmp_path):
         """TC-7.3.1: Measure search latency for 10K embeddings."""
-        from src.storage.faiss_index import BatchedFAISSIndex, FAISSIndexConfig
-        
-        config = FAISSIndexConfig(dimension=512, staging_size=1000)
-        
-        with patch('faiss.IndexHnswFlat'):
-            with patch('faiss.IndexIDMap'):
-                index = BatchedFAISSIndex(config)
-                
-                # Add 1000 embeddings (reduced for test speed)
-                for i in range(1000):
-                    embedding = np.random.rand(512).astype(np.float32)
-                    index.add(embedding, f"face_{i:04d}")
-                
-                index._merge_staging_to_live()
-                
-                # Measure search time
-                query = np.random.rand(512).astype(np.float32)
-                
-                start = time.time()
-                results = index.search(query, k=10)
-                elapsed = time.time() - start
-                
-                # Should complete quickly
-                assert elapsed < 1.0  # 1 second limit
+        index = _faiss_index(tmp_path, staging_size=1000)
+        for i in range(1000):
+            embedding = np.random.rand(512).astype(np.float32)
+            index.add(embedding, f"face_{i:04d}")
+        index._merge_staging_to_live()
+        assert index.live_count == 1000
+
+        query = np.random.rand(512).astype(np.float32)
+        start = time.time()
+        results = index.search(query, k=10)
+        elapsed = time.time() - start
+        assert results
+        assert elapsed < 1.0  # 1 second limit
 
     def test_tc_7_4_1_api_with_valid_jwt(self):
         """TC-7.4.1: Test API with valid JWT token."""
@@ -1022,10 +1033,12 @@ class TestClusteringAndPersonManagement:
             
             result1 = clusterer.cluster(embeddings1, quality1)
             
-            # Add new faces
+            # Add new faces; approximate_predict returns (labels, strengths)
             embeddings2 = np.random.rand(5, 512).astype(np.float32)
-            quality2 = np.random.rand(5)
-            
+            mock_model._prediction_data = object()
+            mock_model.approximate_predict.return_value = (
+                np.zeros(5, dtype=int), np.ones(5))
+
             predictions = clusterer.predict(embeddings2)
             
             # Should assign to existing clusters
@@ -1059,7 +1072,7 @@ class TestDashboardAndMonitoring:
         for i in range(50):
             (base / f"file_{i}.jpg").write_bytes(b"x" * 1024)
         
-        scanner = DriveScanner(Settings())
+        scanner = DriveScanner(Settings(min_file_size_bytes=0))
         results = list(scanner.scan_directory(str(base)))
         
         total_files = sum(len(batch) for batch in results)
@@ -1117,7 +1130,7 @@ class TestErrorHandlingAndRecovery:
         if os.name != 'nt':
             protected_file.chmod(0o000)
         
-        scanner = DriveScanner(Settings())
+        scanner = DriveScanner(Settings(min_file_size_bytes=0))
         
         try:
             results = list(scanner.scan_directory(str(base)))
@@ -1157,7 +1170,7 @@ class TestErrorHandlingAndRecovery:
         reader = ImageReader()
         
         try:
-            result = reader.read(str(corrupted))
+            result = reader.read(corrupted)
             # Should handle gracefully
         except Exception:
             pass  # Expected for corrupted file
@@ -1204,7 +1217,7 @@ class TestRaceConditionsAndConcurrency:
         results = {}
         
         def scan(scan_id):
-            scanner = DriveScanner(Settings())
+            scanner = DriveScanner(Settings(min_file_size_bytes=0))
             scan_results = list(scanner.scan_directory(str(base)))
             total = sum(len(batch) for batch in scan_results)
             results[scan_id] = total
@@ -1243,7 +1256,7 @@ class TestRaceConditionsAndConcurrency:
         delete_thread.start()
         
         try:
-            result = reader.read(str(test_file))
+            result = reader.read(test_file)
             # May succeed or fail gracefully
         except FileNotFoundError:
             pass  # Expected
@@ -1254,122 +1267,100 @@ class TestRaceConditionsAndConcurrency:
 
     def test_tc_11_2_1_concurrent_inserts_same_hash(self, temp_directory):
         """TC-11.2.1: Concurrent inserts with same face hash."""
-        from src.storage.database import DatabaseSession
-        
-        db_path = Path(temp_directory) / "test.db"
-        session = DatabaseSession(str(db_path))
-        
-        # Create table
-        session.execute("""
-            CREATE TABLE IF NOT EXISTS faces (
-                id INTEGER PRIMARY KEY,
-                hash TEXT UNIQUE,
-                path TEXT
-            )
-        """)
-        session.commit()
-        
+        from sqlalchemy import text
+        from sqlalchemy.exc import IntegrityError
+
+        db = _database(temp_directory)
+        with db.engine.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE faces (id INTEGER PRIMARY KEY, "
+                "hash TEXT UNIQUE, path TEXT)"))
         results = []
-        same_hash = "abc123"
-        
+
         def insert(thread_id):
             try:
-                session.execute(
-                    "INSERT INTO faces (hash, path) VALUES (?, ?)",
-                    (same_hash, f"/path/{thread_id}.jpg")
-                )
-                session.commit()
+                with db.engine.begin() as conn:
+                    conn.execute(
+                        text("INSERT INTO faces (hash, path) VALUES (:h, :p)"),
+                        {"h": "abc123", "p": f"/path/{thread_id}.jpg"})
                 results.append("success")
-            except Exception as e:
-                results.append(f"error: {e}")
-        
-        # Concurrent inserts
-        threads = []
-        for i in range(5):
-            t = threading.Thread(target=insert, args=(i,))
-            threads.append(t)
+            except IntegrityError:
+                results.append("error: unique constraint")
+
+        threads = [threading.Thread(target=insert, args=(i,)) for i in range(5)]
+        for t in threads:
             t.start()
-        
         for t in threads:
             t.join()
-        
-        # Only one should succeed due to UNIQUE constraint
-        successes = results.count("success")
-        assert successes <= 1
+
+        # Only one succeeds due to UNIQUE constraint
+        assert results.count("success") == 1
+        db.close()
 
     def test_tc_11_2_2_read_modify_write_race(self, temp_directory):
         """TC-11.2.2: Read-modify-write on same record."""
-        from src.storage.database import DatabaseSession
-        
-        db_path = Path(temp_directory) / "test.db"
-        session = DatabaseSession(str(db_path))
-        
-        session.execute("CREATE TABLE counter (id INTEGER PRIMARY KEY, value INTEGER)")
-        session.execute("INSERT INTO counter (id, value) VALUES (1, 0)")
-        session.commit()
-        
+        from sqlalchemy import text
+        from sqlalchemy.exc import OperationalError
+
+        db = _database(temp_directory)
+        with db.engine.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE counter (id INTEGER PRIMARY KEY, value INTEGER)"))
+            conn.execute(text("INSERT INTO counter (id, value) VALUES (1, 0)"))
+
         def increment():
             for _ in range(100):
-                # Read
-                row = session.execute("SELECT value FROM counter WHERE id = 1").fetchone()
-                value = row[0] if row else 0
-                
-                # Modify
-                value += 1
-                
-                # Write
-                session.execute("UPDATE counter SET value = ? WHERE id = 1", (value,))
-                session.commit()
-        
-        threads = []
-        for _ in range(10):
-            t = threading.Thread(target=increment)
-            threads.append(t)
+                for _attempt in range(50):
+                    try:
+                        with db.engine.begin() as conn:
+                            value = conn.execute(text(
+                                "SELECT value FROM counter WHERE id = 1")
+                            ).scalar()
+                            conn.execute(
+                                text("UPDATE counter SET value = :v WHERE id = 1"),
+                                {"v": value + 1})
+                        break
+                    except OperationalError:
+                        time.sleep(0.01)  # sqlite writer lock; retry
+
+        threads = [threading.Thread(target=increment) for _ in range(10)]
+        for t in threads:
             t.start()
-        
         for t in threads:
             t.join()
-        
-        # Final value may be less than 1000 due to race condition
-        # (demonstrates need for proper locking)
-        row = session.execute("SELECT value FROM counter WHERE id = 1").fetchone()
-        assert row[0] <= 1000
 
-    def test_tc_11_3_1_search_during_index_update(self, temp_directory):
+        with db.engine.connect() as conn:
+            final = conn.execute(
+                text("SELECT value FROM counter WHERE id = 1")).scalar()
+        # Race may lose updates; never exceeds total increments
+        assert 0 < final <= 1000
+        db.close()
+
+    def test_tc_11_3_1_search_during_index_update(self, tmp_path):
         """TC-11.3.1: Search during index update."""
-        from src.storage.faiss_index import BatchedFAISSIndex, FAISSIndexConfig
-        
-        config = FAISSIndexConfig(dimension=512, staging_size=100)
-        
-        with patch('faiss.IndexHnswFlat'):
-            with patch('faiss.IndexIDMap'):
-                index = BatchedFAISSIndex(config)
-                
-                search_results = []
-                
-                def add_embeddings():
-                    for i in range(50):
-                        embedding = np.random.rand(512).astype(np.float32)
-                        index.add(embedding, f"face_{i:03d}")
-                        time.sleep(0.001)
-                
-                def search():
-                    for _ in range(10):
-                        query = np.random.rand(512).astype(np.float32)
-                        results = index.search(query, k=5)
-                        search_results.append(len(results))
-                        time.sleep(0.001)
-                
-                t1 = threading.Thread(target=add_embeddings)
-                t2 = threading.Thread(target=search)
-                
-                t1.start()
-                t2.start()
-                t1.join()
-                t2.join()
-                
-                # Searches should complete without error
-                assert len(search_results) == 10
+        index = _faiss_index(tmp_path, staging_size=100)
+        search_results = []
+
+        def add_embeddings():
+            for i in range(50):
+                embedding = np.random.rand(512).astype(np.float32)
+                index.add(embedding, f"face_{i:03d}")
+                time.sleep(0.001)
+
+        def search():
+            for _ in range(10):
+                query = np.random.rand(512).astype(np.float32)
+                results = index.search(query, k=5)
+                search_results.append(len(results))
+                time.sleep(0.001)
+
+        t1 = threading.Thread(target=add_embeddings)
+        t2 = threading.Thread(target=search)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert len(search_results) == 10
 
     def test_tc_11_4_1_cache_invalidation_on_update(self):
         """TC-11.4.1: Update database, verify cache invalidation."""
@@ -1417,11 +1408,11 @@ class TestAccessPrivilegesAndSecurity:
         from src.discovery.scanner import DriveScanner
         from src.config import Settings
         
-        scanner = DriveScanner(Settings())
+        scanner = DriveScanner(Settings(min_file_size_bytes=0))
         
         # Try to scan protected system directory
         if os.name == 'posix':
-            results = list(scanner.scan_single_drive('/root'))
+            results = list(scanner._scan_single_drive('/root'))
             # Should return empty or handle gracefully
             assert results == [] or results is not None
 
@@ -1430,16 +1421,16 @@ class TestAccessPrivilegesAndSecurity:
         from src.discovery.scanner import DriveScanner
         from src.config import Settings
         
-        scanner = DriveScanner(Settings())
+        scanner = DriveScanner(Settings(min_file_size_bytes=0))
         
         # Try protected path
         if os.name == 'nt':
-            results = list(scanner.scan_single_drive('C:/Program Files'))
+            results = list(scanner._scan_single_drive('C:/Program Files'))
             # Should handle gracefully
             assert results is not None
         else:
             # On Linux, test with /etc
-            results = list(scanner.scan_single_drive('/etc'))
+            results = list(scanner._scan_single_drive('/etc'))
             assert results is not None
 
     def test_tc_12_2_2_scan_user_protected_folders(self, temp_directory):
@@ -1456,10 +1447,10 @@ class TestAccessPrivilegesAndSecurity:
         if os.name != 'nt':
             protected.chmod(0o000)
         
-        scanner = DriveScanner(Settings())
+        scanner = DriveScanner(Settings(min_file_size_bytes=0))
         
         try:
-            results = list(scanner.scan_single_drive(str(protected)))
+            results = list(scanner._scan_single_drive(str(protected)))
             # Should handle gracefully
         finally:
             if os.name != 'nt':
@@ -1468,18 +1459,23 @@ class TestAccessPrivilegesAndSecurity:
     def test_tc_12_3_1_log_access_attempts(self, temp_directory):
         """TC-12.3.1: Verify all access attempts logged."""
         import logging
-        
-        # Setup logging
+
+        # basicConfig is a no-op once root is configured; attach a real
+        # FileHandler (same mechanism setup_logging(log_path=...) uses).
         log_file = Path(temp_directory) / "test.log"
-        logging.basicConfig(filename=str(log_file), level=logging.INFO)
-        
-        logger = logging.getLogger(__name__)
-        logger.info("Access attempt logged")
-        
-        # Verify log entry
+        handler = logging.FileHandler(str(log_file))
+        logger = logging.getLogger("facetracker.access_test")
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        try:
+            logger.info("Access attempt logged")
+            handler.flush()
+        finally:
+            logger.removeHandler(handler)
+            handler.close()
+
         assert log_file.exists()
-        content = log_file.read_text()
-        assert "Access attempt logged" in content
+        assert "Access attempt logged" in log_file.read_text()
 
     def test_tc_12_3_2_log_includes_user_context(self):
         """TC-12.3.2: Log includes user context (admin/standard)."""
@@ -1509,34 +1505,24 @@ class TestResourceMonitoring:
         for i in range(100):
             (base / f"file_{i}.jpg").write_bytes(b"x" * 1024)
         
-        scanner = DriveScanner(Settings())
+        scanner = DriveScanner(Settings(min_file_size_bytes=0))
         
         # Could integrate with psutil for actual CPU monitoring
         results = list(scanner.scan_directory(str(base)))
         
         assert results is not None
 
-    def test_memory_usage_during_indexing(self):
+    def test_memory_usage_during_indexing(self, tmp_path):
         """Monitor memory usage during indexing."""
         import tracemalloc
-        from src.storage.faiss_index import BatchedFAISSIndex, FAISSIndexConfig
-        
+
         tracemalloc.start()
-        
-        config = FAISSIndexConfig(dimension=512, staging_size=100)
-        
-        with patch('faiss.IndexHnswFlat'):
-            with patch('faiss.IndexIDMap'):
-                index = BatchedFAISSIndex(config)
-                
-                for i in range(100):
-                    embedding = np.random.rand(512).astype(np.float32)
-                    index.add(embedding, f"face_{i:03d}")
-        
+        index = _faiss_index(tmp_path, staging_size=100)
+        for i in range(100):
+            embedding = np.random.rand(512).astype(np.float32)
+            index.add(embedding, f"face_{i:03d}")
         current, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
-        
-        # Peak should be reasonable
         assert peak < 500 * 1024 * 1024  # < 500MB
 
     def test_disk_io_during_processing(self, temp_directory):
@@ -1569,7 +1555,7 @@ class TestCriticalFailureConditions:
         reader = ImageReader()
         
         try:
-            result = reader.read("/nonexistent/path/file.jpg")
+            result = reader.read(Path("/nonexistent/path/file.jpg"))
         except Exception:
             pass  # Handled gracefully
         
@@ -1577,25 +1563,30 @@ class TestCriticalFailureConditions:
 
     def test_no_data_corruption_on_error(self, temp_directory):
         """Verify no data corruption on error."""
-        from src.storage.database import DatabaseSession
-        
-        db_path = Path(temp_directory) / "test.db"
-        session = DatabaseSession(str(db_path))
-        
-        session.execute("CREATE TABLE test (id INTEGER PRIMARY KEY, value TEXT)")
-        session.execute("INSERT INTO test (id, value) VALUES (1, 'original')")
-        session.commit()
-        
-        # Attempt operation that might fail
+        from sqlalchemy import text
+        from sqlalchemy.exc import IntegrityError
+
+        db = _database(temp_directory)
+        with db.engine.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE test (id INTEGER PRIMARY KEY, value TEXT)"))
+            conn.execute(text(
+                "INSERT INTO test (id, value) VALUES (1, 'original')"))
+
+        # Duplicate PK fails and rolls back; original intact
         try:
-            session.execute("INSERT INTO test (id, value) VALUES (1, 'duplicate')")
-            session.commit()
-        except Exception:
-            session.rollback()
-        
-        # Verify original data intact
-        row = session.execute("SELECT value FROM test WHERE id = 1").fetchone()
+            with db.engine.begin() as conn:
+                conn.execute(text(
+                    "INSERT INTO test (id, value) VALUES (1, 'duplicate')"))
+            raise AssertionError("duplicate insert should fail")
+        except IntegrityError:
+            pass
+
+        with db.engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT value FROM test WHERE id = 1")).fetchone()
         assert row[0] == 'original'
+        db.close()
 
     def test_graceful_degradation_on_resource_exhaustion(self):
         """Test graceful degradation on resource exhaustion."""

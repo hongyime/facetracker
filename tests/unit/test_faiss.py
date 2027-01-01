@@ -2,31 +2,26 @@
 
 import pytest
 import numpy as np
-from unittest.mock import Mock, patch, MagicMock
-from src.storage.faiss_index import BatchedFAISSIndex, FAISSIndexConfig
-from src.config import StorageConfig
+from src.storage.faiss_index import BatchedFAISSIndex
+from src.config import Settings
 
 
 class TestBatchedFAISSIndex:
     """Test cases for BatchedFAISSIndex class."""
 
     @pytest.fixture
-    def config(self):
-        """Create test configuration."""
-        storage_config = StorageConfig()
-        return FAISSIndexConfig(
-            dimension=512,
-            staging_size=100,  # Small for testing
-            index_type="HNSW64",
-            ef_construction=200,
+    def config(self, tmp_path):
+        """Create test configuration (real Settings, tmp storage root)."""
+        return Settings(
+            face_storage_root=str(tmp_path),
+            faiss_staging_size=100,  # Small for testing
+            faiss_index_type="HNSW64",
         )
 
     @pytest.fixture
     def faiss_index(self, config):
-        """Create FAISS index instance."""
-        with patch('faiss.IndexHnswFlat'):
-            with patch('faiss.IndexIDMap'):
-                return BatchedFAISSIndex(config)
+        """Create FAISS index instance (real faiss, no mocks)."""
+        return BatchedFAISSIndex(config)
 
     def test_index_initialization(self, faiss_index):
         """Test index initializes correctly."""
@@ -41,7 +36,7 @@ class TestBatchedFAISSIndex:
         idx = faiss_index.add(embedding, face_id)
         
         assert idx == 0  # First embedding
-        assert faiss_index.staging_count == 1
+        assert len(faiss_index.staging_vectors) == 1
 
     def test_add_multiple_embeddings(self, faiss_index):
         """Test adding multiple embeddings."""
@@ -49,7 +44,7 @@ class TestBatchedFAISSIndex:
             embedding = np.random.rand(512).astype(np.float32)
             faiss_index.add(embedding, f"face_{i:03d}")
         
-        assert faiss_index.staging_count == 50
+        assert len(faiss_index.staging_vectors) == 50
         assert faiss_index.live_count == 0  # Not merged yet
 
     def test_automatic_merge_at_staging_limit(self, faiss_index):
@@ -60,7 +55,7 @@ class TestBatchedFAISSIndex:
             faiss_index.add(embedding, f"face_{i:03d}")
         
         # Should have triggered merge
-        assert faiss_index.staging_count == 0
+        assert len(faiss_index.staging_vectors) == 0
         assert faiss_index.live_count == 100
 
     def test_search_empty_index(self, faiss_index):
@@ -112,18 +107,18 @@ class TestBatchedFAISSIndex:
             faiss_index.add(embedding, f"face_{i:03d}")
         
         initial_live = faiss_index.live_count
-        initial_staging = faiss_index.staging_count
+        initial_staging = len(faiss_index.staging_vectors)
         
         # Merge
         faiss_index._merge_staging_to_live()
         
-        assert faiss_index.staging_count == 0
+        assert len(faiss_index.staging_vectors) == 0
         assert faiss_index.live_count == initial_live + initial_staging
 
     def test_thread_safety_with_locks(self, faiss_index):
         """Test thread safety mechanisms."""
         # Verify lock exists
-        assert hasattr(faiss_index, '_merge_lock')
+        assert hasattr(faiss_index, 'merge_lock')
 
     def test_atomic_swap_during_merge(self, faiss_index):
         """Test atomic swap mechanism during merge."""
@@ -143,8 +138,11 @@ class TestBatchedFAISSIndex:
         """Test that wrong dimension raises error."""
         wrong_dim_embedding = np.random.rand(256).astype(np.float32)  # Wrong dimension
         
-        with pytest.raises((ValueError, AssertionError)):
-            faiss_index.add(wrong_dim_embedding, "face_001")
+        # Staging accepts it; the dimension error surfaces at merge into
+        # the 512-d live index.
+        faiss_index.add(wrong_dim_embedding, "face_001")
+        with pytest.raises((ValueError, AssertionError, RuntimeError)):
+            faiss_index.force_merge()
 
     def test_duplicate_face_id_handling(self, faiss_index):
         """Test handling of duplicate face IDs."""
@@ -155,8 +153,9 @@ class TestBatchedFAISSIndex:
         faiss_index.add(embedding1, "face_001")
         faiss_index.add(embedding2, "face_001")  # Same ID
         
-        # Should handle gracefully (either update or skip)
-        assert faiss_index.staging_count >= 1
+        # Idempotent add: duplicate face_id is a no-op returning -1
+        assert len(faiss_index.staging_vectors) == 1
+        assert faiss_index.contains("face_001")
 
     def test_search_k_larger_than_index(self, faiss_index):
         """Test search with k larger than index size."""
@@ -197,11 +196,11 @@ class TestBatchedFAISSIndex:
     def test_index_statistics(self, faiss_index):
         """Test index statistics tracking."""
         assert hasattr(faiss_index, 'live_count')
-        assert hasattr(faiss_index, 'staging_count')
+        assert hasattr(faiss_index, 'staging_vectors')
         
         # Initial state
         assert faiss_index.live_count == 0
-        assert faiss_index.staging_count == 0
+        assert len(faiss_index.staging_vectors) == 0
 
     def test_staging_buffer_reset_after_merge(self, faiss_index):
         """Test staging buffer resets after merge."""
@@ -211,7 +210,7 @@ class TestBatchedFAISSIndex:
             faiss_index.add(embedding, f"face_{i:03d}")
         
         # After automatic merge, staging should be reset
-        assert faiss_index.staging_count == 0
+        assert len(faiss_index.staging_vectors) == 0
 
     def test_batch_add_efficiency(self, faiss_index):
         """Test batch adding efficiency."""
@@ -222,7 +221,7 @@ class TestBatchedFAISSIndex:
         for emb, fid in zip(embeddings, face_ids):
             faiss_index.add(emb, fid)
         
-        assert faiss_index.staging_count == 50
+        assert len(faiss_index.staging_vectors) == 50
 
     def test_float16_conversion(self, faiss_index):
         """Test float16 conversion for halfvec compatibility."""
